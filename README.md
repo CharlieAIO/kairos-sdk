@@ -368,10 +368,15 @@ Lower level: build Polymarket order digests yourself, sign them with an EOA or s
 import { signing } from '@kairos.trade/sdk'
 
 const client = new signing.KairosExternalSigningClient({ baseUrl, auth: { bearer: jwt } })
-const intent = await client.createIntent({ intent: { token_id, side: 'buy', price: '0.52', size: '100', time_in_force: 'GTC', neg_risk: false, owner_address, signature_type: 0 }, market_id, outcome: 'Yes' })
+const intent = await client.createIntent({ intent: { token_id, side: 'buy', price: '0.52', size: '100', time_in_force: 'GTC', neg_risk: false, owner_address, signature_type: 0 }, market_id, outcome: 'Yes', client_order_id: clientOrderId })
 const signature = await wallet.signHash(signing.digestToSign(intent))
-await client.submit(intent.payload_id, signature)
+await client.submit(intent.payload_id, signature, { clientOrderId })
 ```
+
+Persist `clientOrderId` before creating the intent. If `signing.KairosApiError`
+reports `outcomeUnknown`, call `client.getOrderByClientId('polymarket', clientOrderId)`
+with `trade:read`. The lookup includes terminal orders. A `null` result means no
+matching order is currently visible. Keep the original ID for reconciliation.
 
 `signing` also exports keccak-256, EIP-712 helpers, the one-shot WebSocket submit and partner delegation. Digests are checked against the server's golden values in the tests.
 

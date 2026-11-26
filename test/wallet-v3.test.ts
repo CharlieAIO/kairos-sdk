@@ -243,7 +243,7 @@ function chainWallet() {
 test("concurrency: two actions on one provider never sign between another's chain switch and signature", async () => {
   const actionOn = (id: string, chainId: string) => [
     (c: Call) => (c.method === "POST" && c.path === "/v3/actions" && (c.body as { action: { orderIds?: string[] } }).action.orderIds?.[0] === id ? [200, step({ id, type: "cancel", status: "needs_signature", chainId, request: { method: "eth_signTypedData_v4", params: [WALLET, JSON.stringify({ want: chainId })] } })] : undefined),
-    (c: Call) => (c.method === "POST" && c.path === `/v3/actions/${id}` ? [200, step({ id, status: "done", result: { cancelled: [id], failed: [] } })] : undefined),
+    (c: Call) => (c.method === "POST" && c.path === `/v3/actions/${id}` ? [200, step({ id, type: "cancel", status: "done", result: { cancelled: [id], failed: [] } })] : undefined),
   ];
   const { impl } = fakeFetch([...actionOn("a", "0x89"), ...actionOn("b", "0x38")] as never);
   const { provider, signedOn } = chainWallet();
@@ -287,7 +287,7 @@ test("abort: a call queued behind another wallet prompt never prompts once abort
   };
   const { impl } = fakeFetch([
     (c) => (c.method === "POST" && c.path === "/v3/actions" ? [200, step({ id: (c.body as { action: { orderIds: string[] } }).action.orderIds[0], status: "needs_signature", request: { method: "eth_signTypedData_v4", params: [WALLET, (c.body as { action: { orderIds: string[] } }).action.orderIds[0]] } })] : undefined),
-    (c) => (c.method === "POST" ? [200, step({ status: "done", result: { cancelled: [], failed: [] } })] : undefined),
+    (c) => (c.method === "POST" ? [200, step({ id: c.path.split("/").at(-1), status: "done", result: { cancelled: [], failed: [] } })] : undefined),
   ]);
   const client = new WalletClient({ baseUrl: "https://exec.test", partnerId: "acme", provider, fetch: impl });
   const first = client.cancel(WALLET, ["first"]);

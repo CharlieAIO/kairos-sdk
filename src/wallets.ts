@@ -3,7 +3,7 @@
 // One setup, order, cancel and read cover every venue; the venue comes from the market.
 
 import { Http, KairosError, type FetchLike, type Query, type RequestOptions } from "./http.ts";
-import { isTransient, marketRef, onChain, retryTransient, signWith, sleep, type CallOptions, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
+import { isTransient, marketRef, onChain, raceSignal, retryTransient, signWith, sleep, type CallOptions, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
 import { FeesClient } from "./fees.ts";
 import { TradePlansClient } from "./trade-plans.ts";
 import { OnchainIntentsClient } from "./onchain-intents.ts";
@@ -432,12 +432,12 @@ export interface WalletCredentials {
   expiresAt: string;
 }
 
-/** Thrown when an action ends in `failed`. Start a new action to retry. */
+/** A failed action or an action whose last known state needs reconciliation. */
 export class ActionFailedError extends Error {
   readonly step: Step;
 
-  constructor(step: Step) {
-    super(step.error ?? `${step.type} failed`);
+  constructor(step: Step, options?: ErrorOptions) {
+    super(step.error ?? `${step.type} failed`, options);
     this.name = "ActionFailedError";
     this.step = step;
   }
@@ -447,7 +447,7 @@ export class ActionFailedError extends Error {
     return this.step.errorCode;
   }
 
-  /** True when the order or cancel may still have happened: check `orders(wallet, { open: true })` before retrying. */
+  /** Check `getAction(step.id)` or reconcile against wallet orders before retrying. */
   get outcomeUnknown(): boolean {
     return this.step.errorCode === "ORDER_OUTCOME_UNKNOWN" || this.step.errorCode === "CANCEL_OUTCOME_UNKNOWN";
   }
@@ -719,8 +719,20 @@ export class WalletClient {
   async resumeAction<R = unknown>(initial: Step<R>, opts: RunActionOptions = {}): Promise<R> {
     const signal = this.signalFor(opts);
     const deadline = Date.now() + this.timeoutMs;
-    const read = (id: string) => retryTransient(() => this.getAction<R>(id, { signal }), deadline, this.pollIntervalMs, signal);
     let step = initial;
+    const read = async () => {
+      const current = step;
+      try {
+        const reply = await beforeActionDeadline(current, deadline, signal, (requestSignal) =>
+          retryTransient(() => this.getAction<R>(current.id, { signal: requestSignal }), deadline, this.pollIntervalMs, requestSignal));
+        return checkedActionReply(current, reply);
+      } catch (cause) {
+        signal?.throwIfAborted();
+        const code = unknownOutcomeCode(current);
+        if (!code || cause instanceof ActionFailedError) throw cause;
+        throw new ActionFailedError({ ...current, error: "could not read the action while reconciling", errorCode: code }, { cause });
+      }
+    };
     const routed = initial.type === "routed_order";
     let plan = initial.route && JSON.stringify(initial.route);
     let approved = false;
@@ -758,24 +770,27 @@ export class WalletClient {
             answer = await onChain(this.provider, open.chainId, () => this.answer(open), signal);
           }
           try {
-            step = await this.answerAction<R>(step.id, answer, { signal });
+            const id = step.id;
+            const reply = await beforeActionDeadline(step, deadline, signal, (requestSignal) =>
+              this.answerAction<R>(id, answer, { signal: requestSignal }));
+            step = checkedActionReply(step, reply);
             busy = 0;
           } catch (e) {
             // Another request holds the action, or the answer may have landed unseen: read it and carry on from where it is.
-            if (!(isBusy(e) || isTransient(e)) || ++busy > MAX_BUSY_RETRIES) throw e;
+            if (!(isBusy(e) || isTransient(e) || (e instanceof KairosError && e.outcomeUnknown)) || ++busy > MAX_BUSY_RETRIES) throw e;
             signal?.throwIfAborted();
             retry = { request: key, answer };
-            await sleep(Math.min(this.pollIntervalMs, 1000), signal);
-            step = await read(step.id);
+            await sleep(Math.max(0, Math.min(this.pollIntervalMs, 1000, deadline - Date.now())), signal);
+            step = await read();
           }
           break;
         }
         case "working": {
           const now = Date.now();
-          if (now > deadline) throw new ActionFailedError({ ...step, error: "timed out waiting for the action", errorCode: timeoutCode(step) });
+          if (now >= deadline) throw actionTimeout(step);
           const wait = step.holdUntilMs && step.holdUntilMs > now ? Math.max(MIN_HOLD_WAIT_MS, step.holdUntilMs - now) : this.pollIntervalMs;
-          await sleep(Math.min(wait, Math.max(0, deadline - now) + 1), signal);
-          step = await read(step.id);
+          await sleep(Math.min(wait, deadline - now), signal);
+          step = await read();
           break;
         }
         default:
@@ -823,10 +838,40 @@ function isBusy(e: unknown): boolean {
 }
 
 // A working order or cancel may still land after the client stops waiting.
-function timeoutCode(step: Step): ActionErrorCode | undefined {
+function unknownOutcomeCode(step: Step): ActionErrorCode | undefined {
   if (step.type === "order" || step.type === "routed_order" || step.type === "combo") return "ORDER_OUTCOME_UNKNOWN";
   if (step.type === "cancel") return "CANCEL_OUTCOME_UNKNOWN";
-  return step.errorCode;
+  return undefined;
+}
+
+function checkedActionReply<R>(current: Step<R>, reply: Step<R>): Step<R> {
+  if (!["needs_signature", "working", "done", "failed"].includes(reply?.status)) {
+    throw new TypeError("invalid action acknowledgement");
+  }
+  if (unknownOutcomeCode(current) && (reply.id !== current.id || reply.type !== current.type)) {
+    throw new TypeError("action acknowledgement changed identity");
+  }
+  return reply;
+}
+
+function actionTimeout(step: Step): ActionFailedError {
+  return new ActionFailedError({ ...step, error: "timed out waiting for the action", errorCode: unknownOutcomeCode(step) ?? step.errorCode });
+}
+
+async function beforeActionDeadline<T>(step: Step, deadline: number, signal: AbortSignal | undefined, send: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw actionTimeout(step);
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => controller.abort(actionTimeout(step)), remaining);
+  try {
+    return await raceSignal(send(controller.signal), controller.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
 }
 
 function isUnsupported(e: unknown): boolean {
