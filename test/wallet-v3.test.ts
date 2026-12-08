@@ -42,6 +42,21 @@ test("order recovery preserves absence and an unavailable venue as different out
   assert.deepEqual(calls.map(({ method }) => method), ["GET", "GET"]);
 });
 
+test("API-key recovery only reuses SIWE when the caller supplied it", async () => {
+  const { impl, calls } = fakeFetch([({ headers }) => headers.authorization
+    ? [200, { order: null }]
+    : [401, { error: "wallet proof required" }]]);
+  const wallet = fakeWallet();
+  const client = new WalletClient({ baseUrl: "https://exec.test", apiKey: KEY, provider: wallet.provider, fetch: impl });
+  await assert.rejects(client.orderByClientId(WALLET, "polymarket", "original"), (error) => error instanceof KairosError && error.status === 401);
+  assert.equal(calls[0].headers.authorization, undefined);
+  client.useCredentials(WALLET, TOKEN);
+  assert.equal(await client.orderByClientId(WALLET, "polymarket", "original"), null);
+  assert.equal(calls[1].headers.authorization, `SIWE ${TOKEN.token}`);
+  assert.deepEqual(calls.map(({ method }) => method), ["GET", "GET"]);
+  assert.deepEqual(wallet.methods(), []);
+});
+
 test("order recovery rejects a malformed or mismatched acknowledgement", async () => {
   const found = { orderId: "saved-order", venue: "polymarket", clientOrderId: "original", status: "filled" };
   const answers = [{}, { ...found, status: undefined }, { ...found, venue: "predictfun" }, { ...found, clientOrderId: "other" }];
@@ -60,6 +75,24 @@ test("V3 order fields with snake-case spellings fail before sending or signing",
   for (const field of ["time_in_force", "post_only", "client_order_id", "expires_at"]) {
     await assert.rejects(client.order(WALLET, { ...order, [field]: true }), new RegExp(field));
   }
+  assert.equal(calls.length, 0);
+  assert.deepEqual(wallet.methods(), []);
+});
+
+test("routed orders, combos and raw cancels reject snake-case fields before sending or signing", async () => {
+  const { impl, calls } = fakeFetch([]);
+  const wallet = fakeWallet();
+  const client = new WalletClient({ baseUrl: "https://exec.test", partnerId: "acme", provider: wallet.provider, fetch: impl });
+  const routed = { market: "polymarket:m", outcome: "Yes", size: "10", client_order_id: "original" };
+  await assert.rejects(client.routedOrder(WALLET, routed), /client_order_id/);
+  assert.throws(() => client.prepareRoutedOrder(WALLET, routed), /client_order_id/);
+  const combo = { legs: ["1", "2"], side: "sell" as const, amount: "10", min_proceeds: "5" };
+  assert.throws(() => client.combo(WALLET, combo), /min_proceeds/);
+  const quote = { legs: ["1", "2"], side: "buy" as const, amount: "10", max_price: "0.4" };
+  assert.throws(() => client.comboQuote(WALLET, quote), /max_price/);
+  assert.throws(() => client.startAction(WALLET, { type: "combo", ...quote }), /max_price/);
+  const cancel = { type: "cancel" as const, all: true as const, venue_order_ids: ["target"] };
+  assert.throws(() => client.startAction(WALLET, cancel), /venue_order_ids/);
   assert.equal(calls.length, 0);
   assert.deepEqual(wallet.methods(), []);
 });

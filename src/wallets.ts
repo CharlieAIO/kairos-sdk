@@ -611,6 +611,7 @@ export class WalletClient {
 
   /** Price a Polymarket combo with a live maker quote. Nothing is signed. */
   comboQuote(wallet: string, combo: Omit<ComboInput, "maxPrice" | "minProceeds">, opts: CallOptions = {}): Promise<ComboResult> {
+    rejectSnakeCaseActionFields(combo);
     return this.run<ComboResult>(wallet, { type: "comboQuote", legs: combo.legs, side: combo.side, amount: String(combo.amount) }, opts);
   }
 
@@ -619,6 +620,7 @@ export class WalletClient {
    * quote under the same limits and a new prompt, up to 3 times, before `SIGNATURE_EXPIRED`.
    */
   combo(wallet: string, combo: ComboInput, opts: CallOptions = {}): Promise<ComboResult> {
+    rejectSnakeCaseActionFields(combo);
     const action: Extract<Action, { type: "combo" }> = { type: "combo", legs: combo.legs, side: combo.side, amount: String(combo.amount) };
     if (combo.maxPrice !== undefined) action.maxPrice = String(combo.maxPrice);
     if (combo.minProceeds !== undefined) action.minProceeds = String(combo.minProceeds);
@@ -660,6 +662,7 @@ export class WalletClient {
   /** Recover a recorded order, including terminal orders. Null means it is not visible yet. */
   async orderByClientId(wallet: string, venue: Venue, clientOrderId: string, opts: CallOptions = {}): Promise<WalletOrder | null> {
     const id = clientOrderId.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    // An authorized API key can recover an order without starting a wallet login.
     const response = await this.callerRequest<{ order: WalletOrder | null }>(
       wallet, "GET", `/v3/wallets/${encodeURIComponent(wallet)}/orders/by-client`,
       { query: { venue, clientOrderId: id }, signal: opts.signal }, !this.apiKeyMode,
@@ -713,12 +716,7 @@ export class WalletClient {
   }
 
   startAction<R = unknown>(wallet: string, action: Action, opts: CallOptions = {}): Promise<Step<R>> {
-    if (action.type === "order") {
-      const fields = { time_in_force: "timeInForce", post_only: "postOnly", client_order_id: "clientOrderId", expires_at: "expiresAt" };
-      for (const [wire, expected] of Object.entries(fields)) {
-        if (Object.hasOwn(action, wire)) throw new TypeError(`Wallet orders use ${expected}, not ${wire}`);
-      }
-    }
+    rejectSnakeCaseActionFields(action);
     return this.http.post("/v3/actions", { wallet, action }, undefined, this.signalFor(opts));
   }
 
@@ -857,6 +855,19 @@ export interface OrdersQuery extends CallOptions {
 
 function actionPath(id: string): string {
   return `/v3/actions/${encodeURIComponent(id)}`;
+}
+
+const SNAKE_CASE_ACTION_FIELDS = [
+  "client_order_id", "time_in_force", "post_only", "expires_at", "order_ids", "venue_order_ids",
+  "max_price", "min_proceeds", "slippage_cents", "market_id", "order_type",
+];
+
+function rejectSnakeCaseActionFields(input: object): void {
+  for (const field of SNAKE_CASE_ACTION_FIELDS) {
+    if (Object.hasOwn(input, field)) {
+      throw new TypeError(`Unsupported wallet action field ${field}. Use the action's camelCase schema.`);
+    }
+  }
 }
 
 function routedAction(order: RoutedOrderInput): Extract<Action, { type: "routedOrder" }> {
