@@ -85,10 +85,16 @@ export const CHAINS: Record<string, unknown> = {
   },
 };
 
-/** Put the wallet on `chainId` (EIP-155 hex), adding the chain first if the wallet does not know it. */
-export async function switchChain(provider: Eip1193Provider, chainId: string): Promise<void> {
+/** The wallet's active chain, or null when it will not say. */
+async function activeChain(provider: Eip1193Provider): Promise<string | null> {
   const current = await provider.request({ method: "eth_chainId", params: [] }).catch(() => null);
-  if (typeof current === "string" && current.toLowerCase() === chainId.toLowerCase()) return;
+  return typeof current === "string" ? current.toLowerCase() : null;
+}
+
+/** Put the wallet on `chainId` (EIP-155 hex), adding the chain first if the wallet does not know it. */
+export async function switchChain(provider: Eip1193Provider, chainId: string, current?: string | null): Promise<void> {
+  current = current === undefined ? await activeChain(provider) : current;
+  if (current === chainId.toLowerCase()) return;
   try {
     await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
   } catch (e) {
@@ -266,9 +272,11 @@ export function withWallet<T>(provider: Eip1193Provider, fn: () => Promise<T>, s
   return raceSignal(next, signal);
 }
 
-/** The user declined the prompt (EIP-1193 4001). */
+/** The user declined the prompt: EIP-1193 4001, WalletConnect's 5000, EIP-5792's 5750, or a wallet that only says so. */
 export function isUserRejection(e: unknown): boolean {
-  return (e as { code?: unknown })?.code === 4001;
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: unknown };
+  if (code === 4001 || code === 5000 || code === 5750) return true;
+  return typeof message === "string" && /\buser (rejected|denied|declined|cancell?ed)\b|\b(rejected|denied|declined|cancell?ed) by (the )?user\b/i.test(message);
 }
 
 /**
@@ -287,10 +295,17 @@ export function onChain<T>(
     provider,
     async () => {
       if (chainId) {
+        const before = await activeChain(provider);
         try {
-          await switchChain(provider, chainId);
+          await switchChain(provider, chainId, before);
         } catch (e) {
           if (!opts?.signatureOnly || isUserRejection(e)) throw e;
+          // Privy reports the refused chain as active afterwards; put the wallet back for the app.
+          const after = await activeChain(provider);
+          if (before && after !== before) {
+            await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: before }] }).catch(() => undefined);
+          }
+          signal?.throwIfAborted();
         }
       }
       return fn();

@@ -755,7 +755,7 @@ export class WalletClient {
           if (!answer) {
             this.onStep?.(step);
             const open = step;
-            answer = await onChain(this.provider, open.chainId, () => this.answer(open), signal, { signatureOnly: signsOnly(open.request!.method) });
+            answer = await onChain(this.provider, open.chainId, () => this.answer(open, signal), signal, { signatureOnly: signsOnly(open.request!.method) });
           }
           try {
             step = await this.answerAction<R>(step.id, answer, { signal });
@@ -785,17 +785,18 @@ export class WalletClient {
   }
 
   /** A signature comes back as `signature`; sent transactions as `result`. */
-  private async answer(step: Step): Promise<ActionAnswer> {
+  private async answer(step: Step, signal?: AbortSignal): Promise<ActionAnswer> {
     const request = step.request!;
     if (request.method === "wallet_sendCalls" || request.method === "eth_sendTransaction") {
       try {
         return { result: await this.provider.request(request) };
       } catch (e) {
-        // The wallet took no batch: anything but the user's refusal gets the same calls one at a time.
-        // Privy's embedded wallet passes `wallet_sendCalls` to the RPC node, so its error code varies.
-        if (!step.fallbackRequests?.length || isUserRejection(e)) throw e;
+        if (!step.fallbackRequests?.length || !noBatchSent(request.method, e)) throw e;
         const hashes: unknown[] = [];
-        for (const tx of step.fallbackRequests) hashes.push(await this.provider.request(tx));
+        for (const tx of step.fallbackRequests) {
+          signal?.throwIfAborted();
+          hashes.push(await this.provider.request(tx));
+        }
         return { result: hashes };
       }
     }
@@ -829,6 +830,16 @@ function timeoutCode(step: Step): ActionErrorCode | undefined {
   if (step.type === "order" || step.type === "routed_order" || step.type === "combo") return "ORDER_OUTCOME_UNKNOWN";
   if (step.type === "cancel") return "CANCEL_OUTCOME_UNKNOWN";
   return step.errorCode;
+}
+
+/**
+ * A failed `wallet_sendCalls` sent nothing, so its calls may go one at a time unless the user said no.
+ * Privy's embedded wallet passes the method to the RPC node, so its error code varies.
+ */
+function noBatchSent(method: string, e: unknown): boolean {
+  if (method === "wallet_sendCalls") return !isUserRejection(e);
+  const code = (e as { code?: number })?.code;
+  return code === 4200 || code === -32601 || code === 4100;
 }
 
 function authHeaders(c: WalletCredentials): Record<string, string> {
