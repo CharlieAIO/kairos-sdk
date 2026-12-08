@@ -187,6 +187,7 @@ export class FeesClient {
         return { transactionHash: hash };
       },
       signal,
+      { signatureOnly: req.kind === "signature" },
     );
   }
 }

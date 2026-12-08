@@ -3,7 +3,7 @@
 // One setup, order, cancel and read cover every venue; the venue comes from the market.
 
 import { Http, KairosError, type FetchLike, type Query, type RequestOptions } from "./http.ts";
-import { isTransient, marketRef, onChain, retryTransient, signWith, sleep, type CallOptions, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
+import { isTransient, isUserRejection, marketRef, onChain, retryTransient, signWith, signsOnly, sleep, type CallOptions, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
 import { FeesClient } from "./fees.ts";
 import { TradePlansClient } from "./trade-plans.ts";
 import { OnchainIntentsClient } from "./onchain-intents.ts";
@@ -755,7 +755,7 @@ export class WalletClient {
           if (!answer) {
             this.onStep?.(step);
             const open = step;
-            answer = await onChain(this.provider, open.chainId, () => this.answer(open), signal);
+            answer = await onChain(this.provider, open.chainId, () => this.answer(open), signal, { signatureOnly: signsOnly(open.request!.method) });
           }
           try {
             step = await this.answerAction<R>(step.id, answer, { signal });
@@ -791,7 +791,9 @@ export class WalletClient {
       try {
         return { result: await this.provider.request(request) };
       } catch (e) {
-        if (!step.fallbackRequests?.length || !isUnsupported(e)) throw e;
+        // The wallet took no batch: anything but the user's refusal gets the same calls one at a time.
+        // Privy's embedded wallet passes `wallet_sendCalls` to the RPC node, so its error code varies.
+        if (!step.fallbackRequests?.length || isUserRejection(e)) throw e;
         const hashes: unknown[] = [];
         for (const tx of step.fallbackRequests) hashes.push(await this.provider.request(tx));
         return { result: hashes };
@@ -827,11 +829,6 @@ function timeoutCode(step: Step): ActionErrorCode | undefined {
   if (step.type === "order" || step.type === "routed_order" || step.type === "combo") return "ORDER_OUTCOME_UNKNOWN";
   if (step.type === "cancel") return "CANCEL_OUTCOME_UNKNOWN";
   return step.errorCode;
-}
-
-function isUnsupported(e: unknown): boolean {
-  const code = (e as { code?: number })?.code;
-  return code === 4200 || code === -32601 || code === 4100;
 }
 
 function authHeaders(c: WalletCredentials): Record<string, string> {

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Embedded wallets such as Privy's: a wallet that refuses to switch to a chain its app has not configured (EIP-1193 `4901`) still answers signature-only steps, since each signature names its own chain. Transactions still need the switch, and a user who declines the switch is never asked to sign.
+- `wallet_sendCalls` falls back to `fallbackRequests` on any error except the user declining (`4001`). Privy's embedded wallet passes the method to the chain's RPC node, so the error code depends on the node.
+
 ## 0.6.0
 
 ### Added

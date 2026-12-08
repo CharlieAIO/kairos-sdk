@@ -266,16 +266,42 @@ export function withWallet<T>(provider: Eip1193Provider, fn: () => Promise<T>, s
   return raceSignal(next, signal);
 }
 
-/** Switch to `chainId` (if given) and run `fn`, holding the provider so nothing else switches in between. */
-export function onChain<T>(provider: Eip1193Provider, chainId: string | null | undefined, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+/** The user declined the prompt (EIP-1193 4001). */
+export function isUserRejection(e: unknown): boolean {
+  return (e as { code?: unknown })?.code === 4001;
+}
+
+/**
+ * Switch to `chainId` (if given) and run `fn`, holding the provider so nothing else switches in between.
+ * With `signatureOnly`, a wallet that cannot switch still signs, since the typed data names its own chain:
+ * embedded wallets such as Privy's refuse chains their app has not configured (4901) but sign for any.
+ */
+export function onChain<T>(
+  provider: Eip1193Provider,
+  chainId: string | null | undefined,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+  opts?: { signatureOnly?: boolean },
+): Promise<T> {
   return withWallet(
     provider,
     async () => {
-      if (chainId) await switchChain(provider, chainId);
+      if (chainId) {
+        try {
+          await switchChain(provider, chainId);
+        } catch (e) {
+          if (!opts?.signatureOnly || isUserRejection(e)) throw e;
+        }
+      }
       return fn();
     },
     signal,
   );
+}
+
+/** Methods that only sign, so the wallet's active chain does not change what it produces. */
+export function signsOnly(method: string): boolean {
+  return method === "eth_signTypedData_v4" || method === "personal_sign";
 }
 
 /** A failure worth repeating for a read or an idempotent write: no response at all, rate limited, or gateway trouble. */
