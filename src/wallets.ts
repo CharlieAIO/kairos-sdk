@@ -7,6 +7,7 @@ import { isTransient, marketRef, onChain, raceSignal, retryTransient, signWith, 
 import { FeesClient } from "./fees.ts";
 import { TradePlansClient } from "./trade-plans.ts";
 import { OnchainIntentsClient } from "./onchain-intents.ts";
+import type { components as ExecutionComponents } from "./openapi/execution.ts";
 
 export { marketRef, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
 
@@ -374,6 +375,7 @@ export interface WalletOrder {
   status: OrderStatus;
   venueOrderId?: string | null;
   clientOrderId?: string | null;
+  terminalFillVerification?: ExecutionComponents["schemas"]["TerminalFillVerification"];
   createdAt: string;
   updatedAt?: string;
   [key: string]: unknown;
@@ -655,6 +657,21 @@ export class WalletClient {
     return this.callerRequest<OrdersPage>(wallet, "GET", `/v3/wallets/${wallet}/orders`, { query, signal: opts.signal }, true);
   }
 
+  /** Recover a recorded order, including terminal orders. Null means it is not visible yet. */
+  async orderByClientId(wallet: string, venue: Venue, clientOrderId: string, opts: CallOptions = {}): Promise<WalletOrder | null> {
+    const response = await this.callerRequest<{ order: WalletOrder | null }>(
+      wallet, "GET", `/v3/wallets/${encodeURIComponent(wallet)}/orders/by-client`,
+      { query: { venue, clientOrderId }, signal: opts.signal }, !this.apiKeyMode,
+    );
+    if (response?.order === null) return null;
+    const order = response?.order;
+    if (!order || order.clientOrderId !== clientOrderId || order.venue !== venue ||
+      typeof order.orderId !== "string" || !order.orderId || typeof order.status !== "string" || !order.status) {
+      throw new TypeError("The order lookup did not return the requested order");
+    }
+    return order;
+  }
+
   /** The wallet's positions on every venue (or one). Logs in first if there is no usable token. */
   async positions(wallet: string, opts: { venue?: Venue } & CallOptions = {}): Promise<WalletPositions> {
     return (await this.positionsPage(wallet, opts)).positions;
@@ -695,6 +712,12 @@ export class WalletClient {
   }
 
   startAction<R = unknown>(wallet: string, action: Action, opts: CallOptions = {}): Promise<Step<R>> {
+    if (action.type === "order") {
+      const fields = { time_in_force: "timeInForce", post_only: "postOnly", client_order_id: "clientOrderId", expires_at: "expiresAt" };
+      for (const [wire, expected] of Object.entries(fields)) {
+        if (Object.hasOwn(action, wire)) throw new TypeError(`Wallet orders use ${expected}, not ${wire}`);
+      }
+    }
     return this.http.post("/v3/actions", { wallet, action }, undefined, this.signalFor(opts));
   }
 
@@ -777,8 +800,16 @@ export class WalletClient {
             busy = 0;
           } catch (e) {
             // Another request holds the action, or the answer may have landed unseen: read it and carry on from where it is.
-            if (!(isBusy(e) || isTransient(e) || (e instanceof KairosError && e.outcomeUnknown)) || ++busy > MAX_BUSY_RETRIES) throw e;
+            const answerUnknown = e instanceof TypeError || (e instanceof KairosError && e.outcomeUnknown);
+            if (!(isBusy(e) || isTransient(e) || answerUnknown)) throw e;
             signal?.throwIfAborted();
+            if (++busy > MAX_BUSY_RETRIES) {
+              const code = answerUnknown && unknownOutcomeCode(step);
+              if (code) {
+                throw new ActionFailedError({ ...step, error: "could not confirm the action after sending its answer", errorCode: code }, { cause: e });
+              }
+              throw e;
+            }
             retry = { request: key, answer };
             await sleep(Math.max(0, Math.min(this.pollIntervalMs, 1000, deadline - Date.now())), signal);
             step = await read();

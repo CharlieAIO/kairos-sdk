@@ -260,13 +260,24 @@ Each action asks the wallet for one `eth_signTypedData_v4` signature per step an
 | Error | Means |
 |---|---|
 | `ActionFailedError` | The action failed. `error.message` says why, and `errorCode` gives a code when there is one (`NO_MATCH`, `VENUE_REJECTED`, `SIGNATURE_EXPIRED`…). Start a new action to retry |
-| `ActionFailedError` with `outcomeUnknown` | The order or cancel may still have happened (`ORDER_OUTCOME_UNKNOWN`, `CANCEL_OUTCOME_UNKNOWN`). Check `orders(wallet, { open: true })` before retrying |
+| `ActionFailedError` with `outcomeUnknown` | The order or cancel may have happened (`ORDER_OUTCOME_UNKNOWN`, `CANCEL_OUTCOME_UNKNOWN`). Read the action and include filled and cancelled orders when you reconcile |
 | `KairosError` with `status` | The request was refused (`400` bad input, `401` missing or expired sign-in, `403` unknown partner or disabled wallet, `404` not the signed-in wallet, `409` not set up or linked to a Kairos account, `429` slow down, `503` unavailable right now). `code` gives a code when the server sent one |
-| `KairosError` with `outcomeUnknown` | A `500`, `502`, `504` or `408`: the request may have taken effect. Check open orders before retrying |
+| `KairosError` with `outcomeUnknown` | A `500`, `502`, `504` or `408`: the request may have taken effect. Check the resulting order state before retrying |
 
 Get your partner id and base URL from Kairos.
 
 `orders` and `positions` return the rows from every venue Kairos could read. `ordersPage` and `positionsPage` also return `venueDetail`, which names any venue that failed. Every method takes `{ signal }` to abort it, and you can pass `signal` to the client too. A held order is polled again at its `holdUntilMs`.
+
+### Recover a single-venue order
+
+Store the venue, order terms and `clientOrderId` before you place the order. If the action answer is lost or the outcome is unknown, read the existing action when you have its ID. Then look up the order using the original venue and client order ID.
+
+```ts
+const order = await kairos.wallet.orderByClientId(wallet, 'polymarket', storedClientOrderId)
+// Inspect order.status and order.terminalFillVerification when an order is returned.
+```
+
+A `null` result means the order is still unresolved. Keep its original ID and terms if you retry the placement. If the venue read fails, keep the outcome unresolved and try the read again. For a routed order, read the action and reconcile each leg using its own ID.
 
 ### Best price across venues
 
