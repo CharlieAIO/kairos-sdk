@@ -26,7 +26,7 @@ test("a lost order answer can be recovered as a fill without sending another ord
     client.order(WALLET, { market: "m", outcome: "Yes", side: "buy", price: "0.5", size: "1", clientOrderId: id }),
     (error) => error instanceof ActionFailedError && error.outcomeUnknown,
   );
-  assert.deepEqual(await client.orderByClientId(WALLET, "polymarket", id), found);
+  assert.deepEqual(await client.orderByClientId(WALLET, "polymarket", ` \u0085${id}\t`), found);
   assert.deepEqual(calls.map(({ method }) => method), ["POST", "POST", "GET", "GET"]);
   assert.equal(calls[3].headers.authorization, `SIWE ${TOKEN.token}`);
   assert.equal(new URL(calls[3].url).searchParams.get("clientOrderId"), id);

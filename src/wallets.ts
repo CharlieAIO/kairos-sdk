@@ -659,13 +659,14 @@ export class WalletClient {
 
   /** Recover a recorded order, including terminal orders. Null means it is not visible yet. */
   async orderByClientId(wallet: string, venue: Venue, clientOrderId: string, opts: CallOptions = {}): Promise<WalletOrder | null> {
+    const id = clientOrderId.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
     const response = await this.callerRequest<{ order: WalletOrder | null }>(
       wallet, "GET", `/v3/wallets/${encodeURIComponent(wallet)}/orders/by-client`,
-      { query: { venue, clientOrderId }, signal: opts.signal }, !this.apiKeyMode,
+      { query: { venue, clientOrderId: id }, signal: opts.signal }, !this.apiKeyMode,
     );
     if (response?.order === null) return null;
     const order = response?.order;
-    if (!order || order.clientOrderId !== clientOrderId || order.venue !== venue ||
+    if (!order || order.clientOrderId !== id || order.venue !== venue ||
       typeof order.orderId !== "string" || !order.orderId || typeof order.status !== "string" || !order.status) {
       throw new TypeError("The order lookup did not return the requested order");
     }
