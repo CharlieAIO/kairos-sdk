@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { canonicalJson, isTransient, requestHash, retryTransient, uintValue } from "../src/common.ts";
+import { Http } from "../src/http.ts";
 import { KairosError } from "../src/index.ts";
 
 test("canonicalJson: sorts keys by UTF-16 code units, no whitespace, and refuses what the server refuses", () => {
@@ -36,4 +37,45 @@ test("retryTransient: repeats network drops and gateway errors until the deadlin
   const controller = new AbortController();
   setTimeout(() => controller.abort(new Error("stop")), 20);
   await assert.rejects(retryTransient(() => Promise.reject(new TypeError("down")), Date.now() + 60_000, 1000, controller.signal), /stop/);
+});
+
+test("a route throttle exposes Retry-After and preserves the deadline", async () => {
+  let calls = 0;
+  const http = new Http({ baseUrl: "https://exec.test", fetch: async () => {
+    calls++;
+    return new Response('{"error":"rate limited"}', { status: 429, headers: { "Retry-After": "2" } });
+  } });
+  await assert.rejects(
+    retryTransient(() => http.get("/v3/wallets/address"), Date.now() + 1000, 1),
+    (error: unknown) => error instanceof KairosError && error.status === 429 && error.retryAfterSeconds === 2,
+  );
+  assert.equal(calls, 1);
+});
+
+test("retryTransient returns a delay longer than the runtime can schedule", async () => {
+  let calls = 0;
+  const throttled = new KairosError(429, "rate limited", {}, 2_147_484);
+  await assert.rejects(
+    retryTransient(async () => {
+      calls++;
+      throw throttled;
+    }, Date.now() + 3_000_000_000, 1, AbortSignal.timeout(500)),
+    (error: unknown) => error === throttled,
+  );
+  assert.equal(calls, 1);
+});
+
+test("retryTransient checks the deadline after the timer wakes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  let calls = 0;
+  const throttled = new KairosError(429, "rate limited", {}, 1);
+  const result = retryTransient(async () => {
+    calls++;
+    throw throttled;
+  }, 1500, 1);
+  const rejected = assert.rejects(result, (error: unknown) => error === throttled);
+  await Promise.resolve();
+  t.mock.timers.tick(1600);
+  await rejected;
+  assert.equal(calls, 1);
 });
