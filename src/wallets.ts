@@ -351,7 +351,7 @@ export interface WalletStatus {
   balance?: string | null;
   /** True when at least one requested venue could not report a balance. */
   balanceUnavailable?: true;
-  /** What the wallet needs next: `"setup"`, `"wait"` (approvals it sent are confirming; nothing to sign), `"fund"`, `"blocked"` (the venue account cannot be used here; see `venueDetail.reason`), or `null` when it can trade. */
+  /** What the wallet needs next: `"setup"`, `"wait"` (approvals it sent are confirming; nothing to sign), `"fund"`, `"blocked"` (the venue account cannot be used here; see `venueDetail.reason`), or `null` when no next step is available. Check `balanceUnavailable` before prompting for funds. */
   next: NextStep;
   /** Venues this deployment offers; others are left out. */
   venues?: Partial<Record<ExecutionComponents["schemas"]["WalletVenue"], VenueStatus>>;
