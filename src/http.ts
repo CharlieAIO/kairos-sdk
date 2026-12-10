@@ -64,6 +64,7 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   /** Aborts the request. */
   signal?: AbortSignal;
+  redirect?: RequestRedirect;
 }
 
 export class Http {
@@ -92,6 +93,7 @@ export class Http {
       headers,
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       signal: opts.signal,
+      redirect: opts.redirect,
     });
     if (!res.ok) {
       const body = await readBody(res);
