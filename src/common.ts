@@ -1,5 +1,6 @@
 // Helpers shared by the wallet API modules: EIP-1193 calls, chain switching, waits, and the value rules the server enforces.
 
+import { KairosError } from "./http.ts";
 import { keccak256, toHex, utf8 } from "./signing/keccak.ts";
 
 /** Anything with an EIP-1193 `request`, e.g. `window.ethereum`, a WalletConnect provider, or a viem/ethers adapter. */
@@ -85,10 +86,16 @@ export const CHAINS: Record<string, unknown> = {
   },
 };
 
-/** Put the wallet on `chainId` (EIP-155 hex), adding the chain first if the wallet does not know it. */
-export async function switchChain(provider: Eip1193Provider, chainId: string): Promise<void> {
+/** The wallet's active chain, or null when it will not say. */
+async function activeChain(provider: Eip1193Provider): Promise<string | null> {
   const current = await provider.request({ method: "eth_chainId", params: [] }).catch(() => null);
-  if (typeof current === "string" && current.toLowerCase() === chainId.toLowerCase()) return;
+  return typeof current === "string" ? current.toLowerCase() : null;
+}
+
+/** Put the wallet on `chainId` (EIP-155 hex), adding the chain first if the wallet does not know it. */
+export async function switchChain(provider: Eip1193Provider, chainId: string, current?: string | null): Promise<void> {
+  current = current === undefined ? await activeChain(provider) : current;
+  if (current === chainId.toLowerCase()) return;
   try {
     await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
   } catch (e) {
@@ -266,16 +273,121 @@ export function withWallet<T>(provider: Eip1193Provider, fn: () => Promise<T>, s
   return raceSignal(next, signal);
 }
 
-/** Switch to `chainId` (if given) and run `fn`, holding the provider so nothing else switches in between. */
-export function onChain<T>(provider: Eip1193Provider, chainId: string | null | undefined, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+/** The user declined the prompt: EIP-1193 4001, WalletConnect's 5000, EIP-5792's 5750, or a wallet that only says so. */
+export function isUserRejection(e: unknown): boolean {
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: unknown };
+  if (code === 4001 || code === 5000 || code === 5750) return true;
+  return typeof message === "string" && /\buser (rejected|denied|declined|cancell?ed)\b|\b(rejected|denied|declined|cancell?ed) by (the )?user\b/i.test(message);
+}
+
+/**
+ * Switch to `chainId` (if given) and run `fn`, holding the provider so nothing else switches in between.
+ * With `signatureOnly`, a wallet that cannot switch still signs, since the typed data names its own chain:
+ * embedded wallets such as Privy's refuse chains their app has not configured (4901) but sign for any.
+ */
+export function onChain<T>(
+  provider: Eip1193Provider,
+  chainId: string | null | undefined,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+  opts?: { signatureOnly?: boolean },
+): Promise<T> {
   return withWallet(
     provider,
     async () => {
-      if (chainId) await switchChain(provider, chainId);
+      if (chainId) {
+        const before = await activeChain(provider);
+        try {
+          await switchChain(provider, chainId, before);
+        } catch (e) {
+          if (!opts?.signatureOnly || isUserRejection(e)) throw e;
+          // Privy reports the refused chain as active afterwards; put the wallet back for the app.
+          const after = await activeChain(provider);
+          if (before && after !== before) {
+            await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: before }] }).catch(() => undefined);
+          }
+          signal?.throwIfAborted();
+        }
+      }
       return fn();
     },
     signal,
   );
+}
+
+/** Methods that only sign, so the wallet's active chain does not change what it produces. */
+export function signsOnly(method: string): boolean {
+  return method === "eth_signTypedData_v4" || method === "personal_sign";
+}
+
+/** One of the wallet's own calls for a sponsor to send; the sponsor sets gas, fees and nonce. */
+export interface SponsoredTransaction {
+  chainId: number;
+  /** The wallet making the call. */
+  from: string;
+  to: string;
+  data: string;
+  /** Wei, as hex. */
+  value: string;
+}
+
+/** Sends a wallet's call with someone else paying the gas and returns the on-chain transaction hash. */
+export type SponsorTransaction = (tx: SponsoredTransaction) => Promise<string>;
+
+/** The calls an `eth_sendTransaction` or `wallet_sendCalls` request makes, one transaction each. */
+export function sponsoredCalls(request: Eip1193Request, chainId?: string | number | null): SponsoredTransaction[] {
+  const p = request.params[0] as { from?: unknown; to?: unknown; data?: unknown; value?: unknown; chainId?: unknown; calls?: unknown } | undefined;
+  const chain = uintValue(p?.chainId ?? chainId);
+  if (!p || typeof p.from !== "string" || chain === undefined) throw new Error(`cannot sponsor this ${request.method}: it names no wallet or chain`);
+  const calls = request.method === "wallet_sendCalls" ? p.calls : request.method === "eth_sendTransaction" ? [p] : undefined;
+  if (!Array.isArray(calls) || !calls.length) throw new Error(`cannot sponsor ${request.method}`);
+  return calls.map((c: { to?: unknown; data?: unknown; value?: unknown }) => {
+    if (typeof c.to !== "string") throw new Error(`cannot sponsor this ${request.method}: a call has no target`);
+    const value = uintValue(c.value ?? "0x0");
+    if (value === undefined) throw new Error(`cannot sponsor this ${request.method}: a call has an invalid value`);
+    return { chainId: Number(chain), from: p.from as string, to: c.to, data: typeof c.data === "string" ? c.data : "0x", value: `0x${value.toString(16)}` };
+  });
+}
+
+/** A sponsor refusing a call for arriving too fast (Privy: `429 too_many_requests`). It sent nothing. */
+function isThrottled(e: unknown): boolean {
+  const { status, code, message } = (e ?? {}) as { status?: unknown; code?: unknown; message?: unknown };
+  return status === 429 || code === "too_many_requests" || (typeof message === "string" && /too many requests|rate.?limit/i.test(message));
+}
+
+/** How long to wait before asking a throttled sponsor for the same call again; after the last, its error is thrown. */
+const THROTTLE_WAITS_MS: readonly number[] = [5_000, 10_000, 20_000, 30_000];
+
+/**
+ * Send every call through the sponsor, in order, and return their transaction hashes. In an approvals batch
+ * (`wallet_sendCalls`) a throttled call is asked again; a single transaction can move funds, so it never is.
+ */
+export async function sendSponsored(
+  sponsor: SponsorTransaction,
+  request: Eip1193Request,
+  chainId?: string | number | null,
+  signal?: AbortSignal,
+  waits: readonly number[] = THROTTLE_WAITS_MS,
+): Promise<string[]> {
+  const hashes: string[] = [];
+  const repeatable = request.method === "wallet_sendCalls";
+  for (const tx of sponsoredCalls(request, chainId)) {
+    let hash: string;
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      try {
+        hash = await sponsor(tx);
+        break;
+      } catch (e) {
+        // Only a throttled approval is repeated: any other failure may have sent the call.
+        if (!repeatable || !isThrottled(e) || attempt >= waits.length) throw e;
+        await sleep(waits[attempt]!, signal);
+      }
+    }
+    if (typeof hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error("sponsorTransaction must resolve to the transaction hash");
+    hashes.push(hash);
+  }
+  return hashes;
 }
 
 /** A failure worth repeating for a read or an idempotent write: no response at all, rate limited, or gateway trouble. */
@@ -284,6 +396,8 @@ export function isTransient(e: unknown): boolean {
   const status = (e as { status?: unknown })?.status;
   return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
 }
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Run an idempotent request, repeating it after transient failures (backing off) until `deadline`; then the last error is thrown. */
 export async function retryTransient<T>(send: () => Promise<T>, deadline: number, intervalMs: number, signal?: AbortSignal): Promise<T> {
@@ -294,7 +408,12 @@ export async function retryTransient<T>(send: () => Promise<T>, deadline: number
       signal?.throwIfAborted();
       if (!isTransient(e) || Date.now() >= deadline) throw e;
       const backoff = Math.min(Math.max(intervalMs, 250) * 2 ** attempt, 30_000);
-      await sleep(Math.min(backoff, Math.max(0, deadline - Date.now())), signal);
+      const remainingMs = Math.max(0, deadline - Date.now());
+      const retryAfterMs = e instanceof KairosError ? (e.retryAfterSeconds ?? 0) * 1000 : 0;
+      const delay = Math.max(backoff, retryAfterMs);
+      if (delay >= remainingMs || delay > MAX_TIMEOUT_MS) throw e;
+      await sleep(delay, signal);
+      if (Date.now() >= deadline) throw e;
     }
   }
 }

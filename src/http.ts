@@ -14,12 +14,16 @@ export class KairosError extends Error {
   /** The machine-readable code from the body (`code`, `errorCode` or `error.code`), when the server sent one. */
   readonly code: string | undefined;
 
-  constructor(status: number, message: string, body: unknown) {
+  /** The server's Retry-After delay in whole seconds, when provided. */
+  readonly retryAfterSeconds?: number;
+
+  constructor(status: number, message: string, body: unknown, retryAfterSeconds?: number) {
     super(message);
     this.name = "KairosError";
     this.status = status;
     this.body = body;
     this.code = bodyCode(body);
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 
   /**
@@ -97,7 +101,10 @@ export class Http {
     });
     if (!res.ok) {
       const body = await readBody(res);
-      throw httpError(res.status, errorMessage(body) ?? `${method} ${path} failed with ${res.status}`, body);
+      const retryAfter = res.headers.get("retry-after")?.trim();
+      const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
+      const retryAfterSeconds = Number.isSafeInteger(seconds) ? seconds : undefined;
+      throw httpError(res.status, errorMessage(body) ?? `${method} ${path} failed with ${res.status}`, body, retryAfterSeconds);
     }
     return res;
   }
@@ -114,9 +121,9 @@ export class Http {
 type QueryValue = string | number | boolean;
 export type Query = Record<string, QueryValue | readonly QueryValue[] | undefined | null>;
 
-function httpError(status: number, message: string, body: unknown): KairosError {
+function httpError(status: number, message: string, body: unknown, retryAfterSeconds?: number): KairosError {
   if (bodyCode(body) === "FEE_SETTLEMENT_REQUIRED") return new FeeSettlementRequiredError(status, message, body as Record<string, unknown>);
-  return new KairosError(status, message, body);
+  return new KairosError(status, message, body, retryAfterSeconds);
 }
 
 function queryString(query?: Query): string {

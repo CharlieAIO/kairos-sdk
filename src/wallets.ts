@@ -3,14 +3,14 @@
 // One setup, order, cancel and read cover every venue; the venue comes from the market.
 
 import { Http, KairosError, type FetchLike, type Query, type RequestOptions } from "./http.ts";
-import { isTransient, marketRef, onChain, retryTransient, signWith, sleep, type CallOptions, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
+import { isTransient, isUserRejection, marketRef, onChain, retryTransient, sendSponsored, signWith, signsOnly, sleep, type CallOptions, type Eip1193Provider, type Eip1193Request, type MarketRef, type SponsorTransaction } from "./common.ts";
 import { FeesClient } from "./fees.ts";
 import { TradePlansClient } from "./trade-plans.ts";
 import { OnchainIntentsClient } from "./onchain-intents.ts";
 import { resolveTrustedCellOrigins } from "./perps.ts";
 import type { components as ExecutionComponents, operations as ExecutionOperations } from "./openapi/execution.ts";
 
-export { marketRef, type Eip1193Provider, type Eip1193Request, type MarketRef } from "./common.ts";
+export { marketRef, type Eip1193Provider, type Eip1193Request, type MarketRef, type SponsoredTransaction, type SponsorTransaction } from "./common.ts";
 
 export type Side = "buy" | "sell";
 export type TimeInForce = "GTC" | "GTD" | "FOK" | "FAK" | "IOC";
@@ -333,6 +333,8 @@ export interface VenueStatus {
   tradingWallet?: string;
   /** Collateral balance in whole units (`currency`); null when it could not be read. */
   balance: string | null;
+  /** True when the balance read failed. Retry status for this venue before asking the user to fund it. */
+  balanceUnavailable?: true;
   currency?: string;
   /** False when this venue could not be read right now (`error` says why); it is left out of `ready` and `next`. */
   available?: boolean;
@@ -350,10 +352,12 @@ export interface WalletStatus {
   ready: boolean;
   /** Polymarket pUSD balance of the trading wallet, when known. */
   balance?: string | null;
-  /** What the wallet needs next: `"setup"`, `"wait"` (approvals it sent are confirming; nothing to sign), `"fund"`, `"blocked"` (the venue account cannot be used here; see `venueDetail.reason`), or `null` when it can trade. */
+  /** True when at least one requested venue could not report a balance. */
+  balanceUnavailable?: true;
+  /** What the wallet needs next: `"setup"`, `"wait"` (approvals it sent are confirming; nothing to sign), `"fund"`, `"blocked"` (the venue account cannot be used here; see `venueDetail.reason`), or `null` when no next step is available. Check `balanceUnavailable` before prompting for funds. */
   next: NextStep;
   /** Venues this deployment offers; others are left out. */
-  venues?: Partial<Record<Venue, VenueStatus>>;
+  venues?: Partial<Record<ExecutionComponents["schemas"]["WalletVenue"], VenueStatus>>;
 }
 
 /** An order, the same shape on every venue: prices 0–1 and sizes in shares, as decimal strings. */
@@ -481,6 +485,13 @@ export interface WalletClientOptions {
   apiKey?: ApiKeyCredentials;
   /** The wallet that signs each step. */
   provider: Eip1193Provider;
+  /**
+   * Pay the wallet's gas: send each transaction through your wallet provider's sponsorship (Privy:
+   * `sendTransaction({ ...tx, value: BigInt(tx.value) }, { sponsor: true })`) or your own relayer, and resolve to its
+   * on-chain hash. An approval the sponsor throttles is asked again after a wait.
+   * Kairos then never asks the wallet to hold gas. Omit it and the wallet sends and pays for its own transactions.
+   */
+  sponsorTransaction?: SponsorTransaction;
   /** Your Kairos base URL. */
   baseUrl: string;
   /** Exact HTTPS origins allowed for regional perp reads. Defaults to the Kairos allowlist for standard hosts. */
@@ -501,6 +512,7 @@ export interface WalletClientOptions {
 /** What the fee, plan and intent clients borrow from the wallet client. */
 export interface WalletContext {
   provider: Eip1193Provider;
+  sponsor?: SponsorTransaction;
   pollIntervalMs: number;
   timeoutMs: number;
   signal(opts?: CallOptions): AbortSignal | undefined;
@@ -527,6 +539,7 @@ export class WalletClient {
   private readonly baseOrigin: string | undefined;
   private readonly trustedCellOrigins: ReadonlySet<string>;
   private readonly provider: Eip1193Provider;
+  private readonly sponsor?: SponsorTransaction;
   private readonly apiKeyMode: boolean;
   private readonly onStep?: (step: Step) => void;
   private readonly pollIntervalMs: number;
@@ -543,11 +556,14 @@ export class WalletClient {
     const auth: Record<string, string> = key
       ? { "x-client-id": key.clientId, "x-api-key": key.apiKey, "x-api-secret": key.apiSecret }
       : { "x-kairos-partner-id": opts.partnerId! };
-    this.http = new Http({ baseUrl: opts.baseUrl, headers: { ...auth, "x-kairos-wallet-api": "2" }, fetch: opts.fetch });
+    if (opts.sponsorTransaction !== undefined && typeof opts.sponsorTransaction !== "function") throw new Error("sponsorTransaction must be a function");
+    const gas: Record<string, string> = opts.sponsorTransaction ? { "x-kairos-gas": "sponsored" } : {};
+    this.http = new Http({ baseUrl: opts.baseUrl, headers: { ...auth, ...gas, "x-kairos-wallet-api": "2" }, fetch: opts.fetch });
     this.cellOptions = { ...opts, apiKey: key && { ...key }, onLogin: undefined, trustedCellOrigins: [] };
     this.baseOrigin = URL.canParse(opts.baseUrl) ? new URL(opts.baseUrl).origin : undefined;
     this.trustedCellOrigins = resolveTrustedCellOrigins(opts.baseUrl, opts.trustedCellOrigins);
     this.provider = opts.provider;
+    this.sponsor = opts.sponsorTransaction;
     this.apiKeyMode = !!key;
     this.onStep = opts.onStep;
     this.pollIntervalMs = opts.pollIntervalMs ?? 2000;
@@ -557,6 +573,7 @@ export class WalletClient {
 
     const context: WalletContext = {
       provider: this.provider,
+      sponsor: this.sponsor,
       pollIntervalMs: this.pollIntervalMs,
       timeoutMs: this.timeoutMs,
       signal: (o) => this.signalFor(o),
@@ -653,8 +670,8 @@ export class WalletClient {
   }
 
   /** Whether the wallet can trade, and what it needs next. */
-  status(wallet: string, opts: CallOptions = {}): Promise<WalletStatus> {
-    return this.http.get<WalletStatus>(`/v3/wallets/${wallet}`, undefined, undefined, this.signalFor(opts));
+  status(wallet: string, opts: { venue?: ExecutionComponents["schemas"]["WalletVenue"] } & CallOptions = {}): Promise<WalletStatus> {
+    return this.http.get<WalletStatus>(`/v3/wallets/${wallet}`, { venue: opts.venue }, undefined, this.signalFor(opts));
   }
 
   /** The wallet's orders; `open: true` for live orders only. Logs in first if there is no usable token. */
@@ -871,7 +888,9 @@ export class WalletClient {
           if (!answer) {
             this.onStep?.(step);
             const open = step;
-            answer = await onChain(this.provider, open.chainId, () => this.answer(open), signal);
+            answer = this.sponsor && sendsTransactions(open.request!.method)
+              ? await this.sponsored(open, this.sponsor, signal)
+              : await onChain(this.provider, open.chainId, () => this.answer(open, signal), signal, { signatureOnly: signsOnly(open.request!.method) });
           }
           try {
             step = await this.answerAction<R>(step.id, answer, { signal });
@@ -900,16 +919,25 @@ export class WalletClient {
     }
   }
 
+  /** The step's transactions, sent by the sponsor: one hash for `eth_sendTransaction`, every hash for `wallet_sendCalls`. */
+  private async sponsored(step: Step, sponsor: SponsorTransaction, signal?: AbortSignal): Promise<ActionAnswer> {
+    const hashes = await sendSponsored(sponsor, step.request!, step.chainId, signal);
+    return { result: step.request!.method === "eth_sendTransaction" ? hashes[0] : hashes };
+  }
+
   /** A signature comes back as `signature`; sent transactions as `result`. */
-  private async answer(step: Step): Promise<ActionAnswer> {
+  private async answer(step: Step, signal?: AbortSignal): Promise<ActionAnswer> {
     const request = step.request!;
     if (request.method === "wallet_sendCalls" || request.method === "eth_sendTransaction") {
       try {
         return { result: await this.provider.request(request) };
       } catch (e) {
-        if (!step.fallbackRequests?.length || !isUnsupported(e)) throw e;
+        if (!step.fallbackRequests?.length || !noBatchSent(request.method, e)) throw e;
         const hashes: unknown[] = [];
-        for (const tx of step.fallbackRequests) hashes.push(await this.provider.request(tx));
+        for (const tx of step.fallbackRequests) {
+          signal?.throwIfAborted();
+          hashes.push(await this.provider.request(tx));
+        }
         return { result: hashes };
       }
     }
@@ -922,6 +950,10 @@ export interface OrdersQuery extends CallOptions {
   /** 1–500. Default 50. */
   limit?: number;
   venue?: Venue;
+}
+
+function sendsTransactions(method: string): boolean {
+  return method === "wallet_sendCalls" || method === "eth_sendTransaction";
 }
 
 function actionPath(id: string): string {
@@ -945,7 +977,12 @@ function timeoutCode(step: Step): ActionErrorCode | undefined {
   return step.errorCode;
 }
 
-function isUnsupported(e: unknown): boolean {
+/**
+ * A failed `wallet_sendCalls` sent nothing, so its calls may go one at a time unless the user said no.
+ * Privy's embedded wallet passes the method to the RPC node, so its error code varies.
+ */
+function noBatchSent(method: string, e: unknown): boolean {
+  if (method === "wallet_sendCalls") return !isUserRejection(e);
   const code = (e as { code?: number })?.code;
   return code === 4200 || code === -32601 || code === 4100;
 }

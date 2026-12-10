@@ -142,6 +142,32 @@ test("reads: status, open orders with query, positions, cancelAll payload", asyn
   assert.equal(cancel.headers.authorization, undefined, "actions never carry the token");
 });
 
+test("status exposes the balance retry cue without signing or retrying automatically", async () => {
+  for (const venue of ["polymarket", "kalshi"] as const) {
+    const result = {
+      wallet: WALLET,
+      ready: true,
+      next: null,
+      balanceUnavailable: true,
+      venues: { [venue]: { ready: true, next: null, balance: null, balanceUnavailable: true } },
+    };
+    const { impl, calls } = fakeFetch([
+      (call) => call.url === `https://exec.test/v3/wallets/${WALLET}?venue=${venue}` ? [200, result] : undefined,
+    ]);
+    const { provider, requests } = fakeWallet();
+    const client = new WalletClient({ baseUrl: "https://exec.test", partnerId: "acme", provider, fetch: impl });
+
+    const status = await client.status(WALLET, { venue });
+
+    assert.equal(status.balanceUnavailable, true);
+    assert.equal(status.venues?.[venue]?.balanceUnavailable, true);
+    assert.equal(status.next, null);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "GET");
+    assert.deepEqual(requests, []);
+  }
+});
+
 test("login: one personal_sign via the login action, token sent only on reads, reused until it expires", async () => {
   const { impl, calls } = fakeFetch([...loginRoutes(), (c) => (c.url.includes("/orders") ? [200, { orders: [] }] : undefined)]);
   const { provider, requests } = fakeWallet("0xsig");
