@@ -1,5 +1,6 @@
 // Helpers shared by the wallet API modules: EIP-1193 calls, chain switching, waits, and the value rules the server enforces.
 
+import { KairosError } from "./http.ts";
 import { keccak256, toHex, utf8 } from "./signing/keccak.ts";
 
 /** Anything with an EIP-1193 `request`, e.g. `window.ethereum`, a WalletConnect provider, or a viem/ethers adapter. */
@@ -396,6 +397,8 @@ export function isTransient(e: unknown): boolean {
   return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /** Run an idempotent request, repeating it after transient failures (backing off) until `deadline`; then the last error is thrown. */
 export async function retryTransient<T>(send: () => Promise<T>, deadline: number, intervalMs: number, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
@@ -405,7 +408,12 @@ export async function retryTransient<T>(send: () => Promise<T>, deadline: number
       signal?.throwIfAborted();
       if (!isTransient(e) || Date.now() >= deadline) throw e;
       const backoff = Math.min(Math.max(intervalMs, 250) * 2 ** attempt, 30_000);
-      await sleep(Math.min(backoff, Math.max(0, deadline - Date.now())), signal);
+      const remainingMs = Math.max(0, deadline - Date.now());
+      const retryAfterMs = e instanceof KairosError ? (e.retryAfterSeconds ?? 0) * 1000 : 0;
+      const delay = Math.max(backoff, retryAfterMs);
+      if (delay >= remainingMs || delay > MAX_TIMEOUT_MS) throw e;
+      await sleep(delay, signal);
+      if (Date.now() >= deadline) throw e;
     }
   }
 }

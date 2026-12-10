@@ -330,6 +330,8 @@ export interface VenueStatus {
   tradingWallet?: string;
   /** Collateral balance in whole units (`currency`); null when it could not be read. */
   balance: string | null;
+  /** True when the balance read failed. Retry status for this venue before asking the user to fund it. */
+  balanceUnavailable?: true;
   currency?: string;
   /** False when this venue could not be read right now (`error` says why); it is left out of `ready` and `next`. */
   available?: boolean;
@@ -347,10 +349,12 @@ export interface WalletStatus {
   ready: boolean;
   /** Polymarket pUSD balance of the trading wallet, when known. */
   balance?: string | null;
-  /** What the wallet needs next: `"setup"`, `"wait"` (approvals it sent are confirming; nothing to sign), `"fund"`, `"blocked"` (the venue account cannot be used here; see `venueDetail.reason`), or `null` when it can trade. */
+  /** True when at least one requested venue could not report a balance. */
+  balanceUnavailable?: true;
+  /** What the wallet needs next: `"setup"`, `"wait"` (approvals it sent are confirming; nothing to sign), `"fund"`, `"blocked"` (the venue account cannot be used here; see `venueDetail.reason`), or `null` when no next step is available. Check `balanceUnavailable` before prompting for funds. */
   next: NextStep;
   /** Venues this deployment offers; others are left out. */
-  venues?: Partial<Record<Venue, VenueStatus>>;
+  venues?: Partial<Record<ExecutionComponents["schemas"]["WalletVenue"], VenueStatus>>;
 }
 
 /** An order, the same shape on every venue: prices 0–1 and sizes in shares, as decimal strings. */
@@ -654,8 +658,8 @@ export class WalletClient {
   }
 
   /** Whether the wallet can trade, and what it needs next. */
-  status(wallet: string, opts: CallOptions = {}): Promise<WalletStatus> {
-    return this.http.get<WalletStatus>(`/v3/wallets/${wallet}`, undefined, undefined, this.signalFor(opts));
+  status(wallet: string, opts: { venue?: ExecutionComponents["schemas"]["WalletVenue"] } & CallOptions = {}): Promise<WalletStatus> {
+    return this.http.get<WalletStatus>(`/v3/wallets/${wallet}`, { venue: opts.venue }, undefined, this.signalFor(opts));
   }
 
   /** The wallet's orders; `open: true` for live orders only. Logs in first if there is no usable token. */

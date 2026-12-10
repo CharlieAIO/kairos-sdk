@@ -27,6 +27,10 @@ const sdk = createKairos({
    - `sdk.wallet.cancel(wallet, [orderId])` cancels one or more open orders.
 5. **Low-level action control**: `startAction`, `getAction`, `answerAction`, and `resumeAction` let you inspect or pause between signing steps.
 
+## Handling an unavailable balance
+
+If `status.balanceUnavailable` is true, check `status.venues` for the affected venue and retry the status read before prompting for a deposit there. For example, use `sdk.wallet.status(wallet, { venue: "polymarket" })` to retry only Polymarket. A venue with a confirmed zero balance can still report its own `next: "fund"`.
+
 ## Typed Perps, Withdrawals & Bridge Quotes (since 0.7.0)
 
 ```ts
