@@ -223,6 +223,7 @@ export class OnchainIntentsClient {
       "0x89",
       async () => [await signWith(this.ctx.provider, prepared.consentRequest), await signWith(this.ctx.provider, prepared.nativeRequest)],
       signal,
+      { signatureOnly: true },
     );
     // Execute is idempotent, so a reply lost in transit is safe to ask for again.
     const deadline = Math.min(Date.now() + (opts.timeoutMs ?? this.ctx.timeoutMs), Date.parse(prepared.intent.terms.executeBefore) + 60_000);
