@@ -373,7 +373,7 @@ export class TradePlansClient {
       if (!req.actionable || req.status !== "ready") continue;
       if (req.kind !== "signature") throw new SafetyCheckError(`plan request ${req.id} asks for a ${req.kind}`, plan);
       opts.onSign?.(req, plan);
-      const signature = await onChain(this.ctx.provider, req.chainId, () => signWith(this.ctx.provider, req.request), signal);
+      const signature = await onChain(this.ctx.provider, req.chainId, () => signWith(this.ctx.provider, req.request), signal, { signatureOnly: true });
       answers.push({ kind: "signature", requestId: req.id, signature });
     }
     // Execute is idempotent, so a reply lost in transit is safe to ask for again.
